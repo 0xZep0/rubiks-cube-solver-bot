@@ -468,13 +468,63 @@ const dist2 = (c6, e6, sp, par) => {
   return d > d2 ? d : d2;
 };
 
+// Combined move-index tables for the phase-1 kid loop.
+const combOfMove = new Int16Array(11880 * 18);
+for (let i = 0; i < 11880 * 18; i++) combOfMove[i] = sfComb[sliceFullMove[i]];
+const c6ParMove = new Int32Array(20160 * 2 * 18);
+for (let c6 = 0; c6 < 20160; c6++) for (let par = 0; par < 2; par++) for (let m = 0; m < 18; m++) {
+  c6ParMove[(c6 * 2 + par) * 18 + m] = c6Move[c6 * 18 + m] * 2 + (par ^ parFlip(m));
+}
+
+// Corner pattern database: exact HTM distance of the corner subproblem (cp x co = 40320 x 2187 states),
+// built by BFS at startup. Used as an admissible bound inside phase 1 (total >= depth + corner distance).
+const IDS8 = [0, 1, 2, 3, 4, 5, 6, 7];
+const cpMove = new Int32Array(40320 * 18), cpT = new Int32Array(40320 * 18);
+{
+  const ncp = new Int8Array(8);
+  for (let c = 0; c < 40320; c++) {
+    const cp = permDecodeM(c, IDS8);
+    for (let m = 0; m < 18; m++) {
+      const mp = MCP[m];
+      for (let to = 0; to < 8; to++) ncp[to] = cp[mp[to]];
+      const r = permRank(ncp, IDS8);
+      cpMove[c * 18 + m] = r; cpT[c * 18 + m] = r * 2187;
+    }
+  }
+}
+const cPDB = new Uint8Array(40320 * 2187).fill(255);
+{
+  const W = (40320 * 2187 + 31) >> 5;
+  let F = new Uint32Array(W), Nf = new Uint32Array(W);
+  cPDB[0] = 0; F[0] = 1;
+  for (let d = 0; d < 12; d++) {
+    const nd = d + 1; let any = false;
+    for (let wi = 0; wi < W; wi++) {
+      let w = F[wi]; if (!w) continue;
+      while (w) {
+        const b = w & -w; const bit = 31 - Math.clz32(b); w ^= b;
+        const s = (wi << 5) + bit;
+        const cp = (s / 2187) | 0, co = s - cp * 2187;
+        const a = cp * 18, bb = co * 18;
+        for (let m = 0; m < 18; m++) {
+          const ns = cpT[a + m] + twistMove[bb + m];
+          if (cPDB[ns] === 255) { cPDB[ns] = nd; Nf[ns >> 5] |= (1 << (ns & 31)); any = true; }
+        }
+      }
+    }
+    const tmp = F; F = Nf; Nf = tmp; Nf.fill(0);
+    if (!any) break;
+  }
+}
+const cpOf = (cp) => permRank(cp, IDS8);
+
 // ---------------------------------------------------------------- search
 const path1 = new Int8Array(32), path2 = new Int8Array(32);
 // Per-depth child buffers (move, coordinates, lower bound), filled and insertion-sorted in place. Phase 1 and
 // phase 2 keep separate buffers: phase 2 runs inside phase 1's stack when a candidate chunk is processed.
 const P1M = new Int32Array(32 * 18), P1A = new Int32Array(32 * 18), P1B = new Int32Array(32 * 18);
 const P1C = new Int32Array(32 * 18), P1D = new Int32Array(32 * 18), P1E = new Int32Array(32 * 18);
-const P1F = new Int32Array(32 * 18), P1G = new Int32Array(32 * 18), P1H = new Int32Array(32 * 18);
+const P1F = new Int32Array(32 * 18), P1G = new Int32Array(32 * 18), P1H = new Int32Array(32 * 18), P1I = new Int32Array(32 * 18);
 const sortKids1 = (base, n) => {
   for (let i = 1; i < n; i++) {
     const d = P1D[base + i], m = P1M[base + i], a = P1A[base + i], b = P1B[base + i], c = P1C[base + i];
@@ -539,33 +589,72 @@ function phase2Search(vs, c6, e6, sp, par, last, d2min, bound, cap) {
     }
     return false;
   };
-  for (let d2 = d2min; d2 <= bound; d2++) {
-    if (dfs(0, d2, c6, e6, sp, par, last, d2min)) {
-      const sol = Array.from(path2.subarray(0, d2));
-      vs.cache.set(key, { sol, lb: d2 });
-      return sol;
+  let foundDepth = 0;
+  const dfsB = (depth, togo, c6, e6, sp, par, last, d) => {
+    if (++vs.nodes > cap) { stopped = true; return false; }
+    if (d === 0) { foundDepth = depth; return true; }
+    if (d > togo) return false;
+    const base = depth * 18, lim = togo - 1;
+    let n = 0;
+    const next = NEXT2[last], a6 = c6 * 18, ae = e6 * 18, as = sp * 18;
+    for (let k = 0; k < next.length; k++) {
+      const m = next[k];
+      const npar = par ^ parFlip(m);
+      let nd = p2A[c648[a6 + m] + sp2[as + m] + npar];
+      if (nd > lim) continue;
+      const nd2 = p2B[e648[ae + m] + sp2[as + m] + npar];
+      if (nd2 > lim) continue;
+      if (nd2 > nd) nd = nd2;
+      P2M[base + n] = m; P2A[base + n] = c6Move[a6 + m]; P2B[base + n] = e6Move[ae + m]; P2C[base + n] = spMove[as + m]; P2E[base + n] = npar; P2D[base + n] = nd; n++;
     }
-    if (stopped) return null;
+    sortKids(P2M, P2A, P2B, P2C, P2D, P2E, base, n);
+    for (let k = 0; k < n; k++) {
+      const m = P2M[base + k];
+      path2[depth] = m;
+      if (dfsB(depth + 1, lim, P2A[base + k], P2B[base + k], P2C[base + k], P2E[base + k], (m / 3) | 0, P2D[base + k])) return true;
+      if (stopped) return false;
+    }
+    return false;
+  };
+  // Bounded DFS with tightening: search at the current bound (success when the phase-2 distance hits
+  // zero), then re-search one below the solution found until it is proven optimal. This visits fewer
+  // nodes than IDA* increments when the bound is loose.
+  let best = null;
+  let b = bound;
+  while (b >= d2min) {
+    if (dfsB(0, b, c6, e6, sp, par, last, d2min)) {
+      best = Array.from(path2.subarray(0, foundDepth));
+      if (foundDepth === d2min) break;
+      b = foundDepth - 1;
+    } else break;
+    if (stopped) return best;
   }
-  vs.cache.set(key, { sol: null, lb: bound + 1 });
+  if (best) { vs.cache.set(key, { sol: best, lb: best.length }); return best; }
+  if (!stopped) vs.cache.set(key, { sol: null, lb: bound + 1 });
   return null;
 }
 
 // One variant search: phase-1 lengths increase; each length's candidates are tried best-first in phase 2.
 // `cap` bounds vs.nodes (cumulative across calls); G holds the cube's global best (original frame).
-function searchVariant(vs, cube, G, cap, d1cap = 12, d1start = -1) {
+// Phase-1 enumeration for one variant: iterative DFS over phase-1 lengths d1start..d1cap, pruned by the
+// phase-1 distance tables and by the corner PDB (depth + corner distance must stay below the incumbent
+// total). Subgroup entries are collected in chunks, sorted by their phase-2 lower bound, and solved
+// optimally in phase 2. Kids are counting-sorted by phase-1 distance so promising branches run first.
+function searchDeep2(vs, cube, G, cap, d1cap = 12, d1start = -1) {
   const tw0 = twistOf(cube.co), fl0 = flipOf(cube.eo), sf0 = sliceFullOf(cube.ep);
-  const c60 = c6Of(cube.cp), par0 = parityOf(cube.cp), ea0 = e3Of(cube.ep, 0), eb0 = e3Of(cube.ep, 3);
-  // Candidates in flat typed arrays (moves packed 13 per slot), processed in chunks sorted by phase-2 bound.
-  const cMoves = new Int8Array(2048 * 13), cLen = new Int8Array(2048);
-  const cC6 = new Int32Array(2048), cE6 = new Int32Array(2048), cSP = new Int32Array(2048);
-  const cPar = new Int32Array(2048), cLast = new Int32Array(2048), cD2 = new Int32Array(2048);
-  const cIdx = new Int32Array(2048);
+  const c60 = c6Of(cube.cp), par0 = parityOf(cube.cp), cp0 = cpOf(cube.cp), e3a0 = e3Of(cube.ep, 0), e3b0 = e3Of(cube.ep, 3);
+  const cMoves = new Int8Array(4096 * 16), cLen = new Int8Array(4096);
+  const cC6 = new Int32Array(4096), cE6 = new Int32Array(4096), cSP = new Int32Array(4096);
+  const cPar = new Int32Array(4096), cLast = new Int32Array(4096), cD2 = new Int32Array(4096);
+  const cIdx = new Int32Array(4096);
   let cN = 0;
   let stopped = false;
   const processCandidates = () => {
-    for (let i = 0; i < cN; i++) cIdx[i] = i;
-    cIdx.subarray(0, cN).sort((a, b) => cD2[a] - cD2[b] || a - b);
+    const cnt = new Int32Array(20);
+    for (let i = 0; i < cN; i++) cnt[cD2[i]]++;
+    let acc = 0;
+    for (let d = 0; d < 20; d++) { const c = cnt[d]; cnt[d] = acc; acc += c; }
+    for (let i = 0; i < cN; i++) cIdx[cnt[cD2[i]]++] = i;
     for (let ii = 0; ii < cN; ii++) {
       if (vs.nodes >= cap) { stopped = true; break; }
       const i = cIdx[ii], len = cLen[i];
@@ -573,37 +662,37 @@ function searchVariant(vs, cube, G, cap, d1cap = 12, d1start = -1) {
       if (cD2[i] > bound) continue;
       const sol = phase2Search(vs, cC6[i], cE6[i], cSP[i], cPar[i], cLast[i], cD2[i], bound, cap);
       if (sol && len + sol.length < G.bestLen) {
-        const total = Array.from(cMoves.subarray(i * 13, i * 13 + len)).concat(sol);
+        const total = Array.from(cMoves.subarray(i * 16, i * 16 + len)).concat(sol);
         G.bestLen = total.length;
         G.best = vs.mapBack(total);
+        if (total.length < vs.ownBest) vs.ownBest = total.length;
       }
     }
     cN = 0;
   };
-  const collect = (depth, sf, c6, par, ea, eb) => {
-    const e6 = mergeE6[ea * 336 + eb], sp = sf % 24;
+  const collect = (depth, sf, c6, par, e3a, e3b) => {
+    const sp = sf % 24, e6 = mergeE6[e3a * 336 + e3b];
     const d2min = dist2(c6, e6, sp, par);
     if (depth + d2min >= G.bestLen) return;
     const i = cN++;
-    cMoves.set(path1.subarray(0, depth), i * 13);
+    cMoves.set(path1.subarray(0, depth), i * 16);
     cLen[i] = depth; cC6[i] = c6; cE6[i] = e6; cSP[i] = sp; cPar[i] = par;
     cLast[i] = depth === 0 ? 6 : (path1[depth - 1] / 3) | 0; cD2[i] = d2min;
-    if (cN >= 2000) processCandidates();
+    if (cN >= 4000) processCandidates();
   };
-  // Iterative phase-1 DFS over an explicit stack (per-depth state in the ST arrays, children in the P1 buffers).
   const STW = new Int32Array(32), SFL = new Int32Array(32), SSF = new Int32Array(32), SC6 = new Int32Array(32);
-  const SPA = new Int32Array(32), SEA = new Int32Array(32), SEB = new Int32Array(32), SLA = new Int32Array(32);
+  const SPA = new Int32Array(32), SLA = new Int32Array(32), SCP = new Int32Array(32), SE3A = new Int32Array(32), SE3B = new Int32Array(32);
   const SD = new Int32Array(32), SKN = new Int32Array(32), SKI = new Int32Array(32);
+  const KO = new Int8Array(32 * 18), KCNT = new Int8Array(20);
   const expand = (depth, togo) => {
     const tw = STW[depth], fl = SFL[depth], sf = SSF[depth], c6 = SC6[depth], par = SPA[depth];
-    const ea = SEA[depth], eb = SEB[depth], last = SLA[depth];
-    const base = depth * 18, lim = togo - 1, nd1 = depth + 1;
-    const checkBound = nd1 + 8 >= G.bestLen;
+    const cp = SCP[depth], last = SLA[depth], e3a = SE3A[depth], e3b = SE3B[depth];
+    const base = depth * 18, lim = togo - 1, nd1 = depth + 1, hLim = G.bestLen - nd1;
     let n = 0;
-    const next = NEXT1[last], at = tw * 18, af = fl * 18, as = sf * 18, ac = c6 * 18, aa = ea * 18, ab = eb * 18;
+    const next = NEXT1[last], at = tw * 18, af = fl * 18, as = sf * 18, ac = c6 * 18, acp = cp * 18, aa = e3a * 18, ab = e3b * 18;
     for (let k = 0; k < next.length; k++) {
       const m = next[k];
-      const nsf = sliceFullMove[as + m], nsl = sfComb[nsf];
+      const nsf = sliceFullMove[as + m], nsl = combOfMove[as + m];
       let nd = sliceTwist[tw495[at + m] + nsl];
       if (nd > lim) continue;
       const nd2 = sliceFlip[fl495[af + m] + nsl];
@@ -613,26 +702,21 @@ function searchVariant(vs, cube, G, cap, d1cap = 12, d1start = -1) {
       const nd3 = twistFlip[tw2048[at + m] + nfl];
       if (nd3 > lim) continue;
       if (nd3 > nd) nd = nd3;
-      const nc6 = c6Move[ac + m], npar = par ^ parFlip(m);
-      const nea = e3aMove[aa + m], neb = e3bMove[ab + m];
-      if (checkBound) {
-        let bound = c6B[nc6 * 2 + npar];
-        const eb2 = eB[nea * 1320 + neb]; if (eb2 > bound) bound = eb2;
-        if (nd1 + bound >= G.bestLen) continue;
-      }
-      P1M[base + n] = m; P1A[base + n] = twistMove[at + m]; P1B[base + n] = nfl; P1C[base + n] = nsf;
-      P1D[base + n] = nd; P1E[base + n] = nc6; P1F[base + n] = npar; P1G[base + n] = nea; P1H[base + n] = neb; n++;
+      const ntw = twistMove[at + m];
+      if (nd1 >= 10 && hLim <= 11 && cPDB[cpT[acp + m] + ntw] >= hLim) continue;
+      const c6p = c6ParMove[(c6 * 2 + par) * 18 + m];
+      P1M[base + n] = m; P1A[base + n] = ntw; P1B[base + n] = nfl; P1C[base + n] = nsf;
+      P1D[base + n] = nd; P1E[base + n] = c6p >> 1; P1F[base + n] = c6p & 1; P1G[base + n] = cpMove[acp + m]; P1H[base + n] = e3aMove[aa + m]; P1I[base + n] = e3bMove[ab + m]; n++;
     }
-    sortKids1(base, n);
     SKN[depth] = n; SKI[depth] = 0;
   };
   const d0 = dist1(tw0, fl0, sfComb[sf0]);
   for (let d1 = d1start >= 0 ? d1start : d0; d1 <= d1cap && d1 < G.bestLen && !stopped; d1++) {
-    STW[0] = tw0; SFL[0] = fl0; SSF[0] = sf0; SC6[0] = c60; SPA[0] = par0; SEA[0] = ea0; SEB[0] = eb0; SLA[0] = 6; SD[0] = d0;
+    STW[0] = tw0; SFL[0] = fl0; SSF[0] = sf0; SC6[0] = c60; SPA[0] = par0; SLA[0] = 6; SD[0] = d0; SCP[0] = cp0; SE3A[0] = e3a0; SE3B[0] = e3b0;
     let depth = 0;
     if (++vs.nodes > cap) { stopped = true; break; }
     if (d1 === 0) {
-      if (d0 === 0) collect(0, sf0, c60, par0, ea0, eb0);
+      if (d0 === 0) collect(0, sf0, c60, par0, e3a0, e3b0);
     } else {
       expand(0, d1);
       while (depth >= 0 && !stopped) {
@@ -642,12 +726,12 @@ function searchVariant(vs, cube, G, cap, d1cap = 12, d1start = -1) {
           path1[depth] = m;
           depth++;
           STW[depth] = P1A[base + k]; SFL[depth] = P1B[base + k]; SSF[depth] = P1C[base + k];
-          SC6[depth] = P1E[base + k]; SPA[depth] = P1F[base + k]; SEA[depth] = P1G[base + k]; SEB[depth] = P1H[base + k];
+          SC6[depth] = P1E[base + k]; SPA[depth] = P1F[base + k]; SCP[depth] = P1G[base + k]; SE3A[depth] = P1H[base + k]; SE3B[depth] = P1I[base + k];
           SLA[depth] = (m / 3) | 0; SD[depth] = P1D[base + k];
           if (++vs.nodes > cap) { stopped = true; break; }
           const togo = d1 - depth;
           if (togo === 0) {
-            if (SD[depth] === 0 && !IN2[m]) collect(depth, SSF[depth], SC6[depth], SPA[depth], SEA[depth], SEB[depth]);
+            if (SD[depth] === 0 && !IN2[m]) collect(depth, SSF[depth], SC6[depth], SPA[depth], SE3A[depth], SE3B[depth]);
             depth--;
           } else {
             expand(depth, togo);
@@ -677,6 +761,7 @@ function makeVariants(facelets, cube) {
           cube: inv ? invertCube(rc) : rc,
           cache: new Map(),
           nodes: 0,
+          ownBest: 31,
           mapBack: (moves) => {
             let ms = moves;
             if (inv) ms = ms.slice().reverse().map((m) => ((m / 3) | 0) * 3 + [2, 1, 0][m % 3]);
@@ -691,65 +776,74 @@ function makeVariants(facelets, cube) {
   return variants;
 }
 
-// Node budgets (work, not time). Calibrated so a 10-cube practice run stays well inside the 60s wall.
-const TOTAL_NODES = 35000000;
-const PASS_A_UD = 1700000;
+// Node budgets (work, not time). Stage 1 enumerates phase-1 lengths up to 12 in the 6 non-mirror
+// variants; stage 2 adds phase-1 length 13 in rounds over all 12 variants (one variant per cube per
+// round, hardest cubes first, full exhaustion caps because improvements tend to sit at the end of a
+// variant's enumeration); stage 3 adds length 14 for cubes still at 19+ moves.
+const TOTAL_NODES = 200000000;
+const VORDER = [1, 3, 5, 4, 0, 2];
+const VO13 = [1, 2, 3, 4, 5, 0];
 
 function solveSet(cubes) {
   const states = cubes.map(({ facelets, cube }) => {
     const G = { best: null, bestLen: 31 };
     return { G, variants: cube && !isSolved(cube) ? makeVariants(facelets, cube) : null, cube };
   });
-  // Pass A: the UD variant of every cube gets a first slice; establishes a solution and a length per cube.
-  for (const st of states) {
-    if (!st.variants) continue;
+  const active = states.filter((st) => st.variants);
+  const totalUsed = () => active.reduce((s, st) => s + st.variants.reduce((a, vs) => a + vs.nodes, 0), 0);
+  // Stage 1a: UD variant of every cube.
+  for (const st of active) {
     const vs = st.variants[0];
-    searchVariant(vs, vs.cube, st.G, vs.nodes + PASS_A_UD);
-    if (!st.G.best) { // emergency: one deep single-variant search so the instance is answered
-      searchVariant(vs, vs.cube, st.G, vs.nodes + 3000000);
+    searchDeep2(vs, vs.cube, st.G, vs.nodes + 1700000, 12);
+    if (!st.G.best) searchDeep2(vs, vs.cube, st.G, vs.nodes + 6000000, 12);
+  }
+  // Stage 1b: remaining non-mirror variants, hardest cubes first, unused slices roll forward.
+  {
+    const share = Math.floor(TOTAL_NODES * 0.3) - totalUsed();
+    const order = active.slice().sort((a, b) => b.G.bestLen - a.G.bestLen);
+    let pool = 0;
+    const per = Math.max(0, Math.floor(share / Math.max(1, order.length)));
+    for (const st of order) {
+      let left = per + pool; pool = 0;
+      for (const vi of [1, 3, 4, 5, 2]) {
+        if (left <= 0 || st.G.bestLen <= 14) break;
+        const vs = st.variants[vi];
+        const before = vs.nodes;
+        searchDeep2(vs, vs.cube, st.G, before + left, 12);
+        left -= vs.nodes - before;
+      }
+      pool = Math.max(0, left);
     }
   }
-  // Pass B: the remaining budget goes to cubes in proportion to how far their best length sits above 14,
-  // hardest first, with unused slices rolling forward.
-  let used = 0;
-  for (const st of states) if (st.variants) for (const vs of st.variants) used += vs.nodes;
-  let remaining = Math.max(0, TOTAL_NODES - used);
-  const order = states.filter((st) => st.variants && st.G.bestLen > 14)
-    .sort((a, b) => b.G.bestLen - a.G.bestLen);
-  const weights = order.map((st) => 1);
-  const wsum = weights.reduce((a, b) => a + b, 0) || 1;
-  let pool = 0;
-  // Variant order in pass B: inverted, rotated and mirrored views first (pass A gave UD its slice), UD last.
-  const vOrder = [1, 3, 4, 5, 2];
-  const passB = remaining;
-  order.forEach((st, idx) => {
-    let left = Math.floor(passB * weights[idx] / wsum) + pool;
-    pool = 0;
-    for (let vi = 0; vi < vOrder.length; vi++) {
-      const vs = st.variants[vOrder[vi]];
-      const before = vs.nodes;
-      searchVariant(vs, vs.cube, st.G, before + left);
-      left -= vs.nodes - before;
-      if (left <= 0 || st.G.bestLen <= 14) break;
+  // Stage 2: phase-1 length 13 in rounds over the 6 variants.
+  const budget13 = Math.floor(TOTAL_NODES * 0.78);
+  for (let r = 0; r < VO13.length && totalUsed() < budget13; r++) {
+    const order = active.filter((st) => st.G.bestLen >= 18).sort((a, b) => b.G.bestLen - a.G.bestLen);
+    for (const st of order) {
+      if (totalUsed() >= budget13) break;
+      const vs = st.variants[VO13[r]];
+      searchDeep2(vs, vs.cube, st.G, vs.nodes + 12000000, 13, 13);
     }
-    pool = Math.max(0, left);
-  });
-  // Pass C: cubes still at 20+ moves get phase-1 length 13 as well (decompositions that enter the subgroup
-  // late), hardest first, from what is left of the budget.
-  let usedC = 0;
-  for (const st of states) if (st.variants) for (const vs of st.variants) usedC += vs.nodes;
-  let leftC = Math.max(0, TOTAL_NODES - usedC);
-  const hard = states.filter((st) => st.variants && st.G.bestLen >= 20).sort((a, b) => b.G.bestLen - a.G.bestLen);
-  const vOrderC = [3, 1, 4, 5, 0, 2];
-  for (const st of hard) {
-    if (leftC <= 0) break;
-    for (let vi = 0; vi < vOrderC.length && leftC > 0; vi++) {
-      const vs = st.variants[vOrderC[vi]];
-      const before = vs.nodes;
-      searchVariant(vs, vs.cube, st.G, before + leftC, 13, 13);
-      leftC -= vs.nodes - before;
-      if (st.G.bestLen < 20) break;
+  }
+  // Stage 3: phase-1 length 14 rounds for cubes still at 19+ (exhaustion runs past 30M nodes, so caps are
+  // generous), then length 14 for 18s, then any remaining length-13 variants.
+  for (const vi of [1, 2, 3]) {
+    const order = active.filter((st) => st.G.bestLen >= 19).sort((a, b) => b.G.bestLen - a.G.bestLen);
+    for (const st of order) {
+      if (totalUsed() >= TOTAL_NODES) break;
+      const vs = st.variants[vi];
+      searchDeep2(vs, vs.cube, st.G, vs.nodes + 60000000, 14, 14);
     }
+    if (totalUsed() >= TOTAL_NODES) break;
+  }
+  for (const vi of VO13) {
+    const order = active.filter((st) => st.G.bestLen >= 18).sort((a, b) => b.G.bestLen - a.G.bestLen);
+    for (const st of order) {
+      if (totalUsed() >= TOTAL_NODES) break;
+      const vs = st.variants[vi];
+      searchDeep2(vs, vs.cube, st.G, vs.nodes + 12000000, 13, 13);
+    }
+    if (totalUsed() >= TOTAL_NODES) break;
   }
   return states.map((st) => (st.cube && isSolved(st.cube) ? [] : st.G.best));
 }
